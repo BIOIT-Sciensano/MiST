@@ -334,6 +334,14 @@ def download(
     show_default=True,
     help="Minimum percentage of datasets where loci should be present",
 )
+@click.option(
+    "-f",
+    "--allele-format",
+    type=click.Choice(MistDists.ALLELE_FORMATS),
+    default='id',
+    show_default=True,
+    help="Report the alleles in the allele matrix as allele ids or allele hashes",
+)
 @_common_options
 def dists(
     inputs: tuple[Path],
@@ -342,6 +350,7 @@ def dists(
     out_matrix: Path,
     min_perc_loci: int,
     min_perc_samples: int,
+    allele_format: str,
     debug: bool,
     log: Path,
 ) -> None:
@@ -366,6 +375,7 @@ def dists(
         out_dists=out_dists,
         min_perc_loci=min_perc_loci,
         min_perc_samples=min_perc_samples,
+        allele_format=allele_format,
     )
     mist_dists.run()
 

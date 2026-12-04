@@ -16,9 +16,16 @@ class MistDists:
     """
 
     MIN_NB_DATASETS = 3
+    ALLELE_FORMATS = ('id', 'hash')
 
     def __init__(
-        self, inputs: list[Path], out_matrix: Path, out_dists: Path, min_perc_loci: int, min_perc_samples: int
+        self,
+        inputs: list[Path],
+        out_matrix: Path,
+        out_dists: Path,
+        min_perc_loci: int,
+        min_perc_samples: int,
+        allele_format: str = 'id',
     ) -> None:
         """
         Initializes the main script.
@@ -27,19 +34,24 @@ class MistDists:
         :param out_dists: Output file with pairwise distances
         :param min_perc_loci: Remove datasets with <% of loci detected
         :param min_perc_samples: Remove loci detected in <% of samples
+        :param allele_format: Report the alleles as allele ids ('id') or allele hashes ('hash')
         :return: None
         """
+        if allele_format not in MistDists.ALLELE_FORMATS:
+            raise ValueError(f'Invalid allele format: {allele_format} (expected: {", ".join(MistDists.ALLELE_FORMATS)})')
         self._inputs = inputs
         self._out_matrix = out_matrix
         self._out_dists = out_dists
         self._min_perc_loci = min_perc_loci
         self._min_perc_samples = min_perc_samples
+        self._allele_format = allele_format
 
     @staticmethod
-    def parse_tsv(path_in: Path) -> tuple[str, pd.Series]:
+    def parse_tsv(path_in: Path, allele_format: str = 'id') -> tuple[str, pd.Series]:
         """
         Parses the input TSV file.
         :param path_in: Input path
+        :param allele_format: Parse the allele ids ('id') or allele hashes ('hash')
         :return: Parsed data
         """
         logger.debug(f'Parsing file: {path_in}')
@@ -62,19 +74,46 @@ class MistDists:
 
         # Extract the sample name
         name = sample_id if sample_id is not None else path_in.name.replace('.tsv', '')
-        return name, data_tsv['allele']
+        col = 'allele_hash' if allele_format == 'hash' else 'allele'
+        if col not in data_tsv.columns:
+            raise ValueError(f"Column '{col}' not found in {path_in} (created with an older MiST version?)")
+        return name, data_tsv[col]
 
     @staticmethod
-    def parse_json(path_in: Path) -> tuple[str, pd.Series]:
+    def _get_allele_hash_str(row: dict) -> str:
+        """
+        Returns the allele hash(es) matching the allele string of a locus in the JSON output.
+        :param row: JSON data for the locus
+        :return: Allele hash string (multiple hashes are separated by '__')
+        """
+        if len(row['allele_results']) == 0:
+            return '-'
+        hash_by_allele = {r['allele']: r.get('allele_hash') for r in row['allele_results']}
+        hashes = [hash_by_allele.get(allele) for allele in row['allele_str'].split('__')]
+        if any(h is None for h in hashes):
+            raise ValueError('Allele hash not found (created with an older MiST version?)')
+        return '__'.join(hashes)
+
+    @staticmethod
+    def parse_json(path_in: Path, allele_format: str = 'id') -> tuple[str, pd.Series]:
         """
         Parses the input JSON file.
         :param path_in: Input path
+        :param allele_format: Parse the allele ids ('id') or allele hashes ('hash')
         :return: Parsed data
         """
         logger.debug(f'Parsing file: {path_in}')
         with path_in.open() as handle:
             data = json.load(handle)
-        alleles = pd.Series({locus: row['allele_str'] for locus, row in data['alleles'].items()})
+        if allele_format == 'hash':
+            try:
+                alleles = pd.Series(
+                    {locus: MistDists._get_allele_hash_str(row) for locus, row in data['alleles'].items()}
+                )
+            except ValueError as err:
+                raise ValueError(f'{err}: {path_in}') from err
+        else:
+            alleles = pd.Series({locus: row['allele_str'] for locus, row in data['alleles'].items()})
         if data['metadata'].get('input', {}).get('sample_id') is not None:
             name = data['metadata']['input']['sample_id']
         else:
@@ -101,10 +140,10 @@ class MistDists:
         datasets = {}
         for path_in in self._inputs:
             if path_in.suffix == '.tsv':
-                name, alleles = MistDists.parse_tsv(path_in)
+                name, alleles = MistDists.parse_tsv(path_in, self._allele_format)
                 datasets[name] = alleles
             elif path_in.suffix == '.json':
-                name, alleles = MistDists.parse_json(path_in)
+                name, alleles = MistDists.parse_json(path_in, self._allele_format)
                 datasets[name] = alleles
             else:
                 raise ValueError(f'Invalid extension: {path_in.suffix} (expected .tsv or .json)')
