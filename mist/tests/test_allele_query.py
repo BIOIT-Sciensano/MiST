@@ -1,12 +1,12 @@
 import json
 import unittest
-import unittest.mock
 from importlib.resources import files
 from pathlib import Path
 
 import pandas as pd
+from Bio import SeqIO
 
-from mist.app import NAME_REPR_INFO, model
+from mist.app import NAME_ALLELE_HASHES, NAME_REPR_INFO, model
 from mist.app.query.allelequeryminimap import AlleleQueryMinimap2, MultiStrategy
 from mist.app.query.seqholder import SeqHolder
 from mist.app.utils import dbutils, sequenceutils, testingutils
@@ -223,14 +223,34 @@ class TestAlleleQuery(unittest.TestCase):
         Tests that exact matches on the reverse strand report the hash stored in the database.
         :return: None
         """
-        seq = 'ATGAAACCCGGGTAA'
-        seq_rc = sequenceutils.rev_complement(seq)
-        data_locus = {'hashes': {sequenceutils.hash_sequence(seq): '5'}}
-        alignment = model.Alignment(seq_id='contig', start=1, end=len(seq), strand='+')
-        for seq_query in (seq, seq_rc):
-            res = AlleleQueryMinimap2._extract_exact_match(seq_query, alignment, data_locus)
-            self.assertEqual(res.allele, '5')
-            self.assertEqual(res.allele_hash, sequenceutils.hash_sequence(seq))
+        locus = 'NEIS0140-subset'
+        with open(self.db_path / locus / 'mist_db.json') as handle:
+            allele_by_hash = json.load(handle)['hashes']
+        with open(self.db_path / locus / f'{locus}.fasta') as handle:
+            seq = str(next(SeqIO.parse(handle, 'fasta')).seq)
+        allele_hash = next(
+            h for h in (sequenceutils.hash_sequence(seq), sequenceutils.hash_sequence(seq, True)) if h in allele_by_hash
+        )
+        for seq_query in (seq, sequenceutils.rev_complement(seq)):
+            path_fasta = self.db_path / 'query.fasta'
+            path_fasta.write_text(f'>contig\n{seq_query}\n')
+            res = AlleleQueryMinimap2(dir_db=self.db_path).query(path_fasta)[locus]
+            self.assertEqual(res.allele_str, allele_by_hash[allele_hash])
+            self.assertEqual(res.allele_results[0].allele_hash, allele_hash)
+
+    def test_allele_hashes_file(self) -> None:
+        """
+        Tests that the results are identical with and without the allele hashes file (older databases).
+        :return: None
+        """
+        self.assertTrue((self.db_path / NAME_ALLELE_HASHES).exists())
+        names = ('perfect_hits', 'novel', 'multi_hit', 'edge', 'both_absent')
+        paths_fasta = [Path(str(files('mist').joinpath(f'resources/testdata/query-{name}.fasta'))) for name in names]
+        results = [AlleleQueryMinimap2(dir_db=self.db_path).query(path) for path in paths_fasta]
+        (self.db_path / NAME_ALLELE_HASHES).unlink()
+        results_fallback = [AlleleQueryMinimap2(dir_db=self.db_path).query(path) for path in paths_fasta]
+        for name, res, res_fallback in zip(names, results, results_fallback):
+            self.assertEqual(res, res_fallback, f'Results differ for {name}')
 
     def test_all_absent(self) -> None:
         """
@@ -282,8 +302,7 @@ class TestAlleleQuery(unittest.TestCase):
             path_fasta = Path(str(files('mist').joinpath(f'resources/testdata/query-{name}.fasta')))
             results = []
             for threads in (1, 2):
-                with unittest.mock.patch.object(AlleleQueryMinimap2, 'MIN_LOCI_PER_WORKER', 1):
-                    results.append(AlleleQueryMinimap2(dir_db=self.db_path).query(path_fasta, threads=threads))
+                results.append(AlleleQueryMinimap2(dir_db=self.db_path).query(path_fasta, threads=threads))
             self.assertEqual(results[0], results[1], f'Results differ for {name}')
 
     def test_min_mid_occ(self) -> None:

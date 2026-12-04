@@ -1,14 +1,13 @@
-import concurrent.futures
 import json
-import multiprocessing
 from collections import Counter
 from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
+import numpy as np
 import pandas as pd
 
-from mist.app import NAME_REPR_INFO, model
+from mist.app import NAME_ALLELE_HASHES, NAME_REPR_INFO, model
 from mist.app.loggers.logger import logger
 from mist.app.query import bestmatching
 from mist.app.query.bestmatching import InvalidLengthException
@@ -65,8 +64,8 @@ class AlleleQueryMinimap2:
     # Factor applied to the largest nb. of representative alleles per locus to obtain the occurrence cutoff
     MID_OCC_FACTOR = 2
 
-    # Minimum nb. of loci per worker process (avoid overhead for small schemes)
-    MIN_LOCI_PER_WORKER = 50
+    # Nb. of rows parsed at once from the allele hashes file
+    CHUNK_SIZE_HASHES = 500_000
 
     def __init__(
         self,
@@ -107,25 +106,64 @@ class AlleleQueryMinimap2:
         data_mm2['query_start'] = data_mm2['qstart'] + 1 - overhang_left.where(is_plus, overhang_right)
         data_mm2['query_end'] = data_mm2['qend'] + overhang_right.where(is_plus, overhang_left)
 
-    @staticmethod
-    def _extract_exact_match(
-        seq: str, alignment: model.Alignment, data_locus: dict[str, Any]
-    ) -> model.AlleleResult | None:
+    def _load_allele_hashes(self, loci: list[str], hashes: set[str]) -> pd.DataFrame:
         """
-        Checks for an exact match.
-        :param seq: Allele sequence
-        :param alignment: Alignment in the input assembly
-        :param data_locus: Locus data
-        :return: Match
+        Loads the database alleles matching any of the given hashes.
+        :param loci: Loci to load (only used for databases without the allele hashes file)
+        :param hashes: Hashes to retrieve
+        :return: Alleles with columns: locus, allele, hash and order (sorts the alleles by position in the locus)
         """
-        allele_hash = sequenceutils.hash_sequence(seq)
-        allele = data_locus['hashes'].get(allele_hash)
-        if allele is None:
-            allele_hash = sequenceutils.hash_sequence(seq, rev_comp=True)
-            allele = data_locus['hashes'].get(allele_hash)
-        if allele is None:
-            return None
-        return model.AlleleResult(allele=allele, alignment=alignment, length=len(seq), allele_hash=allele_hash)
+        path_hashes = self._dir_db / NAME_ALLELE_HASHES
+        if path_hashes.exists():
+            chunks = pd.read_csv(path_hashes, sep='\t', dtype=str, chunksize=AlleleQueryMinimap2.CHUNK_SIZE_HASHES)
+            data_db = pd.concat([chunk[chunk['hash'].isin(hashes)] for chunk in chunks])
+            data_db['order'] = data_db.index
+            return data_db
+
+        # Databases created before the allele hashes file was introduced
+        logger.debug(f'{NAME_ALLELE_HASHES} not found, parsing the hashes from the locus files')
+        records = []
+        for locus in loci:
+            with open(self._dir_db / locus / 'mist_db.json') as handle:
+                data_locus = json.load(handle)
+            records.extend(
+                (locus, allele, h, data_locus['alleles'][allele]['idx'])
+                for h, allele in data_locus['hashes'].items()
+                if h in hashes
+            )
+        return pd.DataFrame(records, columns=['locus', 'allele', 'hash', 'order'])
+
+    def _extract_exact_matches(self, data_mm2: pd.DataFrame) -> pd.DataFrame:
+        """
+        Extracts the seed alignments that match an existing allele exactly (on either strand).
+        :param data_mm2: Minimap2 alignment data
+        :return: Exact matches with columns: locus, allele, hash (of the matching allele), order and the alignment
+        """
+        cols = ['locus', 'query_name', 'query_start', 'query_end', 'sstrand']
+        data = data_mm2[cols].copy()
+        data['seq'] = [
+            self._seq_holder.get_seq(seq_id, start, end)
+            for seq_id, start, end in data[['query_name', 'query_start', 'query_end']].itertuples(index=False, name=None)
+        ]
+        data = data[[bool(seq) for seq in data['seq']]].copy()
+        for ori in ('fwd', 'rev'):
+            hashes = [sequenceutils.hash_sequence(seq, rev_comp=ori == 'rev') for seq in data['seq']]
+            data[f'hash_{ori}'] = pd.Series(hashes, index=data.index, dtype=object)
+
+        # Match both orientations, the forward match has priority
+        data_db = self._load_allele_hashes(
+            loci=list(data['locus'].unique()), hashes=set(data['hash_fwd']) | set(data['hash_rev'])
+        )
+        match_by_ori = {
+            ori: data[['locus', f'hash_{ori}']].merge(
+                data_db, how='left', left_on=['locus', f'hash_{ori}'], right_on=['locus', 'hash']
+            )
+            for ori in ('fwd', 'rev')
+        }
+        is_fwd = match_by_ori['fwd']['allele'].notna().to_numpy()
+        for col in ('allele', 'hash', 'order'):
+            data[col] = np.where(is_fwd, match_by_ori['fwd'][col], match_by_ori['rev'][col])
+        return data[data['allele'].notna()]
 
     def _extract_partial_match(self, df_alignment: pd.DataFrame, locus_name: str) -> model.QueryResult:
         """
@@ -196,71 +234,42 @@ class AlleleQueryMinimap2:
             tags=[model.Tag.NOVEL],
         )
 
-    def _process_locus(self, locus_name: str, df_alignment: pd.DataFrame) -> model.QueryResult:
+    def _type_loci(self, data_mm2: pd.DataFrame) -> dict[str, model.QueryResult]:
         """
-        Types the input locus.
-        :param locus_name: Locus name
-        :param df_alignment: Alignment data
-        :return: Results for the locus
+        Types the loci with seed alignments.
+        :param data_mm2: Minimap2 alignment data
+        :return: Results by locus
         """
-        # Parse database information
-        dir_locus = self._dir_db / locus_name
-        with open(dir_locus / 'mist_db.json') as handle:
-            data_locus = json.load(handle)
-
-        # Process seed alignments
-        matches = []
-        cols = ['query_name', 'query_start', 'query_end', 'sstrand']
-        for seq_id, start, end, strand in df_alignment[cols].itertuples(index=False, name=None):
-            # Retrieve the full sequence
-            seq = self._seq_holder.get_seq(seq_id, start, end)
-            if (seq is None) or (len(seq) == 0):
-                continue
-
-            # Check for an exact match
-            alignment = model.Alignment(seq_id=seq_id, start=start, end=end, strand=strand)
-            match_perfect = self._extract_exact_match(seq, alignment, data_locus)
-            if match_perfect is not None:
-                matches.append(match_perfect)
-
-        # Check if perfect matches have been found
-        matches.sort(key=lambda res: data_locus['alleles'][res.allele]['idx'])
-        if len(matches) > 0:
-            return model.QueryResult(
+        # Exact matches (sorted on the position of the allele in the locus FASTA file)
+        data_exact = self._extract_exact_matches(data_mm2).sort_values('order', kind='stable')
+        matches_by_locus: dict[str, list[model.AlleleResult]] = {}
+        cols = ['locus', 'allele', 'query_name', 'query_start', 'query_end', 'sstrand', 'seq', 'hash']
+        for locus, allele, seq_id, start, end, strand, seq, allele_hash in data_exact[cols].itertuples(
+            index=False, name=None
+        ):
+            matches_by_locus.setdefault(str(locus), []).append(
+                model.AlleleResult(
+                    allele=allele,
+                    alignment=model.Alignment(seq_id=seq_id, start=start, end=end, strand=strand),
+                    length=len(seq),
+                    allele_hash=allele_hash,
+                )
+            )
+        results_by_locus = {
+            locus: model.QueryResult(
                 merge_results(matches, self._multi_strategy.value),
                 allele_results=matches,
                 tags=[model.Tag.MULTI] if len(matches) > 1 else [model.Tag.EXACT],
             )
+            for locus, matches in matches_by_locus.items()
+        }
 
-        # Check imperfect matches
-        logger.debug(f'Screening for imperfect hits for: {locus_name}')
-        return self._extract_partial_match(df_alignment, locus_name)
-
-    def _process_loci(self, data_by_locus: dict[str, pd.DataFrame], threads: int) -> dict[str, model.QueryResult]:
-        """
-        Types the input loci.
-        :param data_by_locus: Alignment data by locus
-        :param threads: Number of threads to use
-        :return: Results by locus
-        """
-        nb_workers = min(threads, len(data_by_locus) // AlleleQueryMinimap2.MIN_LOCI_PER_WORKER)
-        if nb_workers <= 1:
-            return {locus: self._process_locus(locus, data) for locus, data in data_by_locus.items()}
-
-        # Processes (parsing is CPU-bound)
-        with concurrent.futures.ProcessPoolExecutor(
-            max_workers=nb_workers,
-            mp_context=multiprocessing.get_context('spawn'),
-            initializer=_init_worker,
-            initargs=(self,),
-        ) as executor:
-            results = executor.map(
-                _process_locus_worker,
-                data_by_locus.keys(),
-                data_by_locus.values(),
-                chunksize=max(1, len(data_by_locus) // (20 * nb_workers)),
-            )
-            return dict(zip(data_by_locus.keys(), results))
+        # Imperfect matches (only for the loci without exact matches)
+        data_imperfect = data_mm2[~data_mm2['locus'].isin(list(results_by_locus))]
+        for locus, data_locus in data_imperfect.groupby('locus'):
+            logger.debug(f'Screening for imperfect hits for: {locus}')
+            results_by_locus[str(locus)] = self._extract_partial_match(data_locus, str(locus))
+        return results_by_locus
 
     def _get_min_mid_occ(self) -> int:
         """
@@ -328,36 +337,10 @@ class AlleleQueryMinimap2:
         self._seq_holder = SeqHolder(path_fasta)
 
         # Perform the querying
-        data_by_locus = {
-            str(locus): data for locus, data in data_mm2.groupby('locus') if (loci is None) or (locus in loci)
-        }
-        results_by_locus = self._process_loci(data_by_locus, threads)
+        if loci is not None:
+            data_mm2 = data_mm2[data_mm2['locus'].isin(loci)]
+        results_by_locus = self._type_loci(data_mm2)
         return {
             locus: results_by_locus.get(locus, model.QueryResult(model.ALLELE_MISSING, [], [model.Tag.ABSENT]))
             for locus in all_loci
         }
-
-
-# Query used by the worker processes
-_worker_query: AlleleQueryMinimap2 | None = None
-
-
-def _init_worker(query: AlleleQueryMinimap2) -> None:
-    """
-    Initializes a worker process.
-    :param query: Allele query
-    :return: None
-    """
-    global _worker_query
-    _worker_query = query
-
-
-def _process_locus_worker(locus_name: str, df_alignment: pd.DataFrame) -> model.QueryResult:
-    """
-    Types the input locus in a worker process.
-    :param locus_name: Locus name
-    :param df_alignment: Alignment data
-    :return: Results for the locus
-    """
-    # noinspection PyProtectedMember
-    return _worker_query._process_locus(locus_name, df_alignment)
