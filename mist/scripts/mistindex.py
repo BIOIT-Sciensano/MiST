@@ -1,4 +1,5 @@
 import concurrent.futures
+import gzip
 import json
 import logging
 import re
@@ -8,7 +9,7 @@ from typing import Any
 
 from Bio import SeqIO
 
-from mist.app import NAME_DB_INFO, NAME_REPR_INFO
+from mist.app import NAME_ALLELE_HASHES, NAME_DB_INFO, NAME_REPR_INFO
 from mist.app.loggers.logger import logger
 from mist.app.utils import (
     clusterutils,
@@ -178,6 +179,9 @@ class MistIndex:
         minimap2utils.create_index(path_fasta_out)
         logger.info(f'Combined FASTA file created: {path_fasta_out} ({nb_seqs:,} sequences)')
 
+        # Store the hashes of all alleles in a single file (used for the exact matching)
+        self._write_allele_hashes(dir_out)
+
         # Store the nb. of representative alleles per locus (used to set the Minimap2 occurrence cutoff)
         with open(dir_out / NAME_REPR_INFO, 'w') as handle:
             json.dump({'nb_repr_by_locus': dbutils.count_alleles_by_locus(path_fasta_out)}, handle, indent=2)
@@ -192,6 +196,23 @@ class MistIndex:
         if self._path_profiles:
             shutil.copyfile(self._path_profiles, dir_out / 'profiles.tsv')
         logger.info('Indexing finished successfully')
+
+    def _write_allele_hashes(self, dir_out: Path) -> None:
+        """
+        Writes the hashes of all alleles to a single (gzipped) TSV file. Within each locus, the alleles are sorted on
+        their position in the input FASTA file.
+        :param dir_out: Output directory
+        :return: None
+        """
+        with gzip.open(dir_out / NAME_ALLELE_HASHES, 'wt') as handle_out:
+            handle_out.write('locus\tallele\thash\n')
+            for locus in self._loci:
+                with open(dir_out / locus / 'mist_db.json') as handle_in:
+                    data_locus = json.load(handle_in)
+                hash_by_allele = {allele: h for h, allele in data_locus['hashes'].items()}
+                for allele in sorted(hash_by_allele, key=lambda a: data_locus['alleles'][a]['idx']):
+                    handle_out.write(f'{locus}\t{allele}\t{hash_by_allele[allele]}\n')
+        logger.info(f'Allele hashes stored in: {dir_out / NAME_ALLELE_HASHES}')
 
     def _copy_db_info(self, dir_out: Path) -> None:
         """
