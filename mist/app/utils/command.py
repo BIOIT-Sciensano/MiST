@@ -1,6 +1,7 @@
+import shlex
 import subprocess
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 from mist.app.loggers.logger import logger
 
@@ -10,10 +11,11 @@ class Command:
     Class to handle the execution of commands
     """
 
-    def __init__(self, command: str = None) -> None:
+    def __init__(self, command: Union[str, list[str]] = None) -> None:
         """
         Initializes the command object.
-        :param command: (optional) Command line call
+        :param command: (optional) Command line call, a string is executed through a shell, a list of arguments is
+            executed directly (without shell interpretation)
         """
         self._stdout = None
         self._stderr = None
@@ -46,7 +48,7 @@ class Command:
         return self._exit_code
 
     @property
-    def command(self) -> str:
+    def command(self) -> Union[str, list[str]]:
         """
         Returns the command line call.
         :return: Command line call
@@ -54,7 +56,7 @@ class Command:
         return self._command
 
     @command.setter
-    def command(self, cmd: str) -> None:
+    def command(self, cmd: Union[str, list[str]]) -> None:
         """
         Sets the command line call.
         :param cmd: Command
@@ -63,7 +65,12 @@ class Command:
         self._command = cmd
 
     def run(
-        self, folder: Path, stderr_handle=subprocess.PIPE, disable_logging: bool = False, timeout: Optional[int] = None
+        self,
+        folder: Path,
+        stderr_handle=subprocess.PIPE,
+        disable_logging: bool = False,
+        timeout: Optional[int] = None,
+        stdout_handle=subprocess.PIPE,
     ) -> None:
         """
         Runs the command given at command initialization
@@ -71,18 +78,21 @@ class Command:
         :param stderr_handle: Handle for the standard error (e.g. PIPE or STDOUT)
         :param disable_logging: If True, logging is disabled
         :param timeout: Timeout for the command execution
+        :param stdout_handle: Handle for the standard output (e.g. PIPE or an open file), stdout is only captured
+            (and logged) when set to PIPE
         :return: None
         """
-        if disable_logging is False:
-            logger.info(f'Executing command: {self.command}')
         if self.command is None:
             raise ValueError("Invalid command 'None'")
+        use_shell = isinstance(self._command, str)
+        if disable_logging is False:
+            logger.info(f'Executing command: {self.command if use_shell else shlex.join(self.command)}')
         self._procedure = subprocess.run(
             self._command,
-            stdout=subprocess.PIPE,
+            stdout=stdout_handle,
             stderr=stderr_handle,
-            shell=True,
-            executable='/bin/bash',
+            shell=use_shell,
+            executable='/bin/bash' if use_shell else None,
             cwd=folder,
             timeout=timeout,
             text=True,
