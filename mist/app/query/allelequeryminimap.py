@@ -1,4 +1,6 @@
+import concurrent.futures
 import json
+import multiprocessing
 from collections import Counter
 from enum import Enum
 from pathlib import Path
@@ -63,6 +65,9 @@ class AlleleQueryMinimap2:
     # Factor applied to the largest nb. of representative alleles per locus to obtain the occurrence cutoff
     MID_OCC_FACTOR = 2
 
+    # Minimum nb. of loci per worker process (avoid overhead for small schemes)
+    MIN_LOCI_PER_WORKER = 50
+
     def __init__(
         self,
         dir_db: Path,
@@ -120,20 +125,37 @@ class AlleleQueryMinimap2:
             return None
         return model.AlleleResult(allele=allele, alignment=alignment, length=len(seq))
 
-    def _extract_partial_match(self, df_alignment: pd.DataFrame, locus_name: str) -> model.QueryResult | None:
+    def _extract_partial_match(self, df_alignment: pd.DataFrame, locus_name: str) -> model.QueryResult:
         """
-        Checks for an exact match.
+        Checks for an imperfect match. The alignment with the lowest divergence is screened first. If this does not
+        result in a novel allele, the alignment with the highest coverage-weighted identity is screened as a fallback.
         :param df_alignment: Minimap2 alignment data
         :param locus_name: Locus name
         :return: Match
         """
         divergence = df_alignment['tag_dv'].str.rsplit(':', n=1).str[-1].astype(float)
-        best_idx = divergence.idxmin()
+        idx_first = divergence.idxmin()
+        result = self._screen_alignment(df_alignment.loc[idx_first], locus_name)
+        if (model.Tag.NOVEL in result.tags) or (model.Tag.EDGE in result.tags):
+            return result
+
+        # Short spurious alignments can have a lower divergence than the actual locus
+        coverage = (df_alignment['send'] - df_alignment['sstart']) / df_alignment['slen']
+        idx_fallback = (coverage * (1 - divergence)).idxmax()
+        if idx_fallback == idx_first:
+            return result
+        result_fallback = self._screen_alignment(df_alignment.loc[idx_fallback], locus_name)
+        return result_fallback if model.Tag.NOVEL in result_fallback.tags else result
+
+    def _screen_alignment(self, alignment: pd.Series, locus_name: str) -> model.QueryResult:
+        """
+        Checks if the region covered by the given alignment is an imperfect match.
+        :param alignment: Minimap2 alignment
+        :param locus_name: Locus name
+        :return: Match
+        """
         seq = self._seq_holder.get_seq(
-            df_alignment.loc[best_idx, 'query_name'],
-            df_alignment.loc[best_idx, 'query_start'],
-            df_alignment.loc[best_idx, 'query_end'],
-            df_alignment.loc[best_idx, 'sstrand'],
+            alignment['query_name'], alignment['query_start'], alignment['query_end'], alignment['sstrand']
         )
         if len(seq) == 0:
             # Allele coordinates extend beyond assembly boundaries —> likely contig edge
@@ -158,10 +180,10 @@ class AlleleQueryMinimap2:
                 model.AlleleResult(
                     allele=allele_hash_shown,
                     alignment=model.Alignment(
-                        seq_id=df_alignment.loc[best_idx, 'query_name'],
-                        start=int(df_alignment.loc[best_idx, 'query_start']),
-                        end=int(df_alignment.loc[best_idx, 'query_end']),
-                        strand=df_alignment.loc[best_idx, 'sstrand'],
+                        seq_id=alignment['query_name'],
+                        start=int(alignment['query_start']),
+                        end=int(alignment['query_end']),
+                        strand=alignment['sstrand'],
                     ),
                     length=len(seq),
                     sequence=seq,
@@ -210,6 +232,32 @@ class AlleleQueryMinimap2:
         # Check imperfect matches
         logger.debug(f'Screening for imperfect hits for: {locus_name}')
         return self._extract_partial_match(df_alignment, locus_name)
+
+    def _process_loci(self, data_by_locus: dict[str, pd.DataFrame], threads: int) -> dict[str, model.QueryResult]:
+        """
+        Types the input loci.
+        :param data_by_locus: Alignment data by locus
+        :param threads: Number of threads to use
+        :return: Results by locus
+        """
+        nb_workers = min(threads, len(data_by_locus) // AlleleQueryMinimap2.MIN_LOCI_PER_WORKER)
+        if nb_workers <= 1:
+            return {locus: self._process_locus(locus, data) for locus, data in data_by_locus.items()}
+
+        # Processes (parsing is CPU-bound)
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=nb_workers,
+            mp_context=multiprocessing.get_context('spawn'),
+            initializer=_init_worker,
+            initargs=(self,),
+        ) as executor:
+            results = executor.map(
+                _process_locus_worker,
+                data_by_locus.keys(),
+                data_by_locus.values(),
+                chunksize=max(1, len(data_by_locus) // (20 * nb_workers)),
+            )
+            return dict(zip(data_by_locus.keys(), results))
 
     def _get_min_mid_occ(self) -> int:
         """
@@ -277,12 +325,36 @@ class AlleleQueryMinimap2:
         self._seq_holder = SeqHolder(path_fasta)
 
         # Perform the querying
-        results_by_locus: dict[str, model.QueryResult] = {}
-        for locus, data in data_mm2.groupby('locus'):
-            if (loci is not None) and (locus not in loci):
-                continue
-            results_by_locus[str(locus)] = self._process_locus(str(locus), data)
+        data_by_locus = {
+            str(locus): data for locus, data in data_mm2.groupby('locus') if (loci is None) or (locus in loci)
+        }
+        results_by_locus = self._process_loci(data_by_locus, threads)
         return {
             locus: results_by_locus.get(locus, model.QueryResult(model.ALLELE_MISSING, [], [model.Tag.ABSENT]))
             for locus in all_loci
         }
+
+
+# Query used by the worker processes
+_worker_query: AlleleQueryMinimap2 | None = None
+
+
+def _init_worker(query: AlleleQueryMinimap2) -> None:
+    """
+    Initializes a worker process.
+    :param query: Allele query
+    :return: None
+    """
+    global _worker_query
+    _worker_query = query
+
+
+def _process_locus_worker(locus_name: str, df_alignment: pd.DataFrame) -> model.QueryResult:
+    """
+    Types the input locus in a worker process.
+    :param locus_name: Locus name
+    :param df_alignment: Alignment data
+    :return: Results for the locus
+    """
+    # noinspection PyProtectedMember
+    return _worker_query._process_locus(locus_name, df_alignment)
