@@ -117,6 +117,37 @@ class TestDists(unittest.TestCase):
             self.assertTrue(self._is_valid_output_file(path_out_matrix))
             self.assertEqual(result.exit_code, 0)
 
+    def test_allele_format_hash(self) -> None:
+        """
+        Tests the mist dists script with the alleles reported as hashes (TSV and JSON input).
+        :return: None
+        """
+        runner = CliRunner()
+        for ext in ('.tsv', '.json'):
+            with testingutils.get_temp_dir() as dir_temp:
+                path_out_dists = Path(dir_temp, 'output_dists.tsv')
+                path_out_matrix = Path(dir_temp, 'output_matrix.tsv')
+                # noinspection PyTypeChecker
+                result = runner.invoke(
+                    cli,
+                    [
+                        'dists',
+                        *(str(x) for x in TestDists.get_output_files(ext)),
+                        '--out-dists',
+                        str(path_out_dists),
+                        '--out-matrix',
+                        str(path_out_matrix),
+                        '--allele-format',
+                        'hash',
+                    ],
+                    catch_exceptions=False,
+                )
+
+                # Verify output
+                self.assertEqual(result.exit_code, 0)
+                df_matrix = pd.read_table(path_out_matrix, index_col='ID', dtype=str)
+                self.assertEqual(df_matrix.loc['GCF_000010485.1', 'adk'], '44ddb633d476185cdc430e366852d3c97ed1e814')
+
     def test_invalid_input(self) -> None:
         """
         Tests the mist dists script with invalid input (too few input files).
