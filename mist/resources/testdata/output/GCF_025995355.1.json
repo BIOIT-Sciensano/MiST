@@ -12,7 +12,8 @@
             "strand": "+"
           },
           "sequence": null,
-          "closest_alleles": null
+          "closest_alleles": null,
+          "allele_hash": "483e4e27bf162e284ca0eeb9559e6b6d29dbfde9"
         }
       ],
       "tags": []
@@ -29,7 +30,8 @@
             "strand": "-"
           },
           "sequence": null,
-          "closest_alleles": null
+          "closest_alleles": null,
+          "allele_hash": "b59df71cdea283973a0e0552882ef40032f7bca8"
         }
       ],
       "tags": []
@@ -46,7 +48,8 @@
             "strand": "-"
           },
           "sequence": null,
-          "closest_alleles": null
+          "closest_alleles": null,
+          "allele_hash": "eaeeae4847f82c08dd940d769ec25502408c0666"
         }
       ],
       "tags": []
@@ -63,7 +66,8 @@
             "strand": "+"
           },
           "sequence": null,
-          "closest_alleles": null
+          "closest_alleles": null,
+          "allele_hash": "5237b3676a2a0d7e37cff035c1ed38e9817cd596"
         }
       ],
       "tags": []
@@ -80,7 +84,8 @@
             "strand": "-"
           },
           "sequence": null,
-          "closest_alleles": null
+          "closest_alleles": null,
+          "allele_hash": "b3a2db5188744907266f1f7af34bd16c5ad42836"
         }
       ],
       "tags": []
@@ -97,7 +102,8 @@
             "strand": "+"
           },
           "sequence": null,
-          "closest_alleles": null
+          "closest_alleles": null,
+          "allele_hash": "c3f32f2593cd45a1d41b16d0393207fee580296c"
         }
       ],
       "tags": []
@@ -114,7 +120,8 @@
             "strand": "-"
           },
           "sequence": null,
-          "closest_alleles": null
+          "closest_alleles": null,
+          "allele_hash": "a46563fab5cd31a3ec29bf2cd4aa85a8df59813f"
         }
       ],
       "tags": []

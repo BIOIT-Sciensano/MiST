@@ -1,8 +1,8 @@
-locus	allele	is_novel
-adk	-	False
-fumC	7	False
-gyrB	4	False
-icd	8	False
-mdh	8	False
-purA	18	False
-recA	233	False
+locus	allele	allele_hash	is_novel
+adk	-	-	False
+fumC	7	b094301d163686e6d7d0e44c21f07456de6689fa	False
+gyrB	4	cac93858fe6676f924c2dd6e14bad41bc4bf1b46	False
+icd	8	04fff1d55e90dc0f13c38b7ef7b15669c132a78d	False
+mdh	8	df6358651f0d9dd0546af5436bc5e1e0d117f274	False
+purA	18	c51c3b7ec04f33b815a7985cc8f01da7c84aa5c0	False
+recA	233	950fccae2090ca31818c2b5798abe7eb176ab119	False
