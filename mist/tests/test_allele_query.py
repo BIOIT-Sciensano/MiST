@@ -1,9 +1,13 @@
 import unittest
+import unittest.mock
 from importlib.resources import files
 from pathlib import Path
 
+import pandas as pd
+
 from mist.app import NAME_REPR_INFO, model
 from mist.app.query.allelequeryminimap import AlleleQueryMinimap2, MultiStrategy
+from mist.app.query.seqholder import SeqHolder
 from mist.app.utils import dbutils, testingutils
 from mist.scripts.mistindex import MistIndex
 
@@ -94,6 +98,82 @@ class TestAlleleQuery(unittest.TestCase):
             self.assertIn(expected_tag, res.tags, f"No exact match for {locus}")
             self.assertEqual(res.allele_str, allele_by_locus[locus], f"Wrong allele for {locus}")
 
+    def _extract_spurious_seed(self, seq_spurious: str | None, seq_locus: str) -> model.QueryResult:
+        """
+        Extracts the partial match for a short low-divergence alignment combined with a full-length alignment.
+        :param seq_spurious: Sequence for the short alignment, None if it extends beyond the contig edge
+        :param seq_locus: Sequence for the full-length alignment
+        :return: Query result
+        """
+        length = len(seq_locus)
+        seqs = [seq_locus] if seq_spurious is None else [seq_locus, seq_spurious]
+        start = 10 * length if seq_spurious is None else 1
+        caller = AlleleQueryMinimap2(dir_db=self.db_path)
+        caller._seq_holder = SeqHolder(seqs=seqs)
+        data_alignment = pd.DataFrame(
+            {
+                'query_name': [str(len(seqs) - 1), '0'],
+                'query_start': [start, 1],
+                'query_end': [start + length - 1, length],
+                'sstrand': ['+', '+'],
+                'sstart': [0, 0],
+                'send': [length // 10, length],
+                'slen': [length, length],
+                'tag_dv': ['dv:f:0.0010', 'dv:f:0.0200'],
+            }
+        )
+        return caller._extract_partial_match(data_alignment, 'NEIS0140-subset')
+
+    def _get_novel_seq(self) -> str:
+        """
+        Returns the sequence of a novel allele.
+        :return: Sequence
+        """
+        path_fasta = Path(str(files('mist').joinpath('resources/testdata/query-novel.fasta')))
+        result_by_locus = AlleleQueryMinimap2(dir_db=self.db_path).query(path_fasta=path_fasta)
+        return result_by_locus['NEIS0140-subset'].allele_results[0].sequence
+
+    def test_novel_allele_spurious_seed(self) -> None:
+        """
+        Tests that a short spurious alignment with a lower divergence does not mask a novel allele.
+        :return: None
+        """
+        seq_novel = self._get_novel_seq()
+        for seq_spurious in ('A' * len(seq_novel), 'A' * 10):
+            res = self._extract_spurious_seed(seq_spurious, seq_novel)
+            self.assertEqual(res.tags, [model.Tag.NOVEL])
+            self.assertEqual(res.allele_results[0].sequence, seq_novel)
+            self.assertEqual(res.allele_results[0].alignment.seq_id, '0')
+
+    def test_novel_allele_lowest_divergence(self) -> None:
+        """
+        Tests that the fallback is not used when the alignment with the lowest divergence is a novel allele.
+        :return: None
+        """
+        seq_novel = self._get_novel_seq()
+        seq_other = seq_novel[:-1] + ('A' if seq_novel[-1].upper() != 'A' else 'C')
+        res = self._extract_spurious_seed(seq_novel, seq_other)
+        self.assertEqual(res.tags, [model.Tag.NOVEL])
+        self.assertEqual(res.allele_results[0].sequence, seq_novel)
+
+    def test_novel_allele_edge(self) -> None:
+        """
+        Tests that the fallback is not used when the alignment with the lowest divergence is on a contig edge.
+        :return: None
+        """
+        res = self._extract_spurious_seed(None, self._get_novel_seq())
+        self.assertEqual(res.tags, [model.Tag.EDGE])
+
+    def test_fallback_not_novel(self) -> None:
+        """
+        Tests that the initial result is kept when the fallback is not a novel allele.
+        :return: None
+        """
+        length = len(self._get_novel_seq())
+        res = self._extract_spurious_seed('A' * 10, 'C' * length)
+        self.assertEqual(res.allele_str, model.ALLELE_MISSING)
+        self.assertEqual(res.tags, [model.Tag.INDEL])
+
     def test_multi_hit(self) -> None:
         """
         Tests allele calling with multiple exact hits.
@@ -148,6 +228,19 @@ class TestAlleleQuery(unittest.TestCase):
         for locus, res in result_by_locus.items():
             expected_tag = TestAlleleQuery.get_expected_tag(allele_by_locus[locus])
             self.assertIn(expected_tag, res.tags, f"No exact match for {locus}")
+
+    def test_threads(self) -> None:
+        """
+        Tests that the results do not depend on the number of threads.
+        :return: None
+        """
+        for name in ('perfect_hits', 'novel', 'multi_hit', 'edge', 'both_absent'):
+            path_fasta = Path(str(files('mist').joinpath(f'resources/testdata/query-{name}.fasta')))
+            results = []
+            for threads in (1, 2):
+                with unittest.mock.patch.object(AlleleQueryMinimap2, 'MIN_LOCI_PER_WORKER', 1):
+                    results.append(AlleleQueryMinimap2(dir_db=self.db_path).query(path_fasta, threads=threads))
+            self.assertEqual(results[0], results[1], f'Results differ for {name}')
 
     def test_min_mid_occ(self) -> None:
         """
