@@ -1,8 +1,9 @@
 import shutil
 import sys
+import tempfile
 from importlib.resources import files
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from furl import furl
 
@@ -36,6 +37,7 @@ class BIGSDbAuthDownloader(BaseDownloader):
         if self._dir_tokens is None:
             raise ValueError("Token directory should be set")
         self._timeout: int = kwargs.get('timeout') or self.DEFAULT_TIMEOUT
+        self._dir_tokens_work: Optional[Path] = None
 
     @property
     def path_script(self) -> str:
@@ -56,32 +58,38 @@ class BIGSDbAuthDownloader(BaseDownloader):
 
     def _retrieve_page(self, url: str, path_out: Path) -> Path:
         """
-        Downloads a FASTA file using OAuth.
-        :param url: URL to the FASTA file
+        Downloads a page using OAuth.
+        The script is called without a shell, so the (server-provided) URL and paths are never interpreted by a shell.
+        Output is written to a temporary file that is only moved to the output path if the download succeeded.
+        :param url: URL to the page
         :param path_out: Output path
-        :return: None
+        :return: Output path
         """
-        command = Command(
-            ' '.join(
-                [
-                    sys.executable,
-                    self.path_script,
-                    '--key_name',
-                    self._key_name,
-                    '--site',
-                    self._site,
-                    '--url',
-                    url,
-                    '--token_dir',
-                    str(self._dir_tokens.absolute()),
-                    '--cron',
-                    f'> {path_out.absolute()}',
-                ]
-            )
-        )
-        command.run(self.dir_out, timeout=self._timeout)
-        if not command.exit_code == 0:
-            raise RuntimeError(f'Error retrieving: {url}\n{command.stderr}')
+        if self._dir_tokens_work is None:
+            raise RuntimeError('Token directory not initialized')
+        cmd = [
+            sys.executable,
+            self.path_script,
+            '--key_name',
+            self._key_name,
+            '--site',
+            self._site,
+            '--url',
+            url,
+            '--token_dir',
+            str(self._dir_tokens_work.absolute()),
+            '--cron',
+        ]
+        command = Command(cmd)
+        path_partial = path_out.with_name(f'{path_out.name}.part')
+        try:
+            with path_partial.open('w') as handle:
+                command.run(self.dir_out, timeout=self._timeout, stdout_handle=handle)
+            if not command.exit_code == 0:
+                raise RuntimeError(f'Error retrieving: {url}\n{command.stderr}')
+            path_partial.replace(path_out)
+        finally:
+            path_partial.unlink(missing_ok=True)
         return path_out
 
     def _download_fasta_files(self, metadata: dict[str, Any]) -> list[Path]:
@@ -113,23 +121,25 @@ class BIGSDbAuthDownloader(BaseDownloader):
         if 'lincodes' in metadata:
             self._extra_db_info['lincodes'] = metadata['lincodes']
 
-        # Create a temporary directory to store the tokens (to avoid overwriting the original files)
-        dir_tokens_temp = dir_out / 'tokens'
-        dir_tokens_temp.mkdir(exist_ok=True)
-        for p_file in self._dir_tokens.iterdir():
-            if p_file.is_file():
-                shutil.copyfile(p_file, dir_tokens_temp / p_file.name)
-        logger.info(f"Tokens copied to: {dir_tokens_temp}")
-        self._dir_tokens = dir_tokens_temp
+        # Work on a copy of the tokens (to avoid overwriting the original files), stored in a private temporary dir
+        with tempfile.TemporaryDirectory(prefix='mist_tokens_') as dir_tokens_temp:
+            self._dir_tokens_work = Path(dir_tokens_temp)
+            self._dir_tokens_work.chmod(0o700)
+            for p_file in self._dir_tokens.iterdir():
+                if p_file.is_file():
+                    shutil.copyfile(p_file, self._dir_tokens_work / p_file.name)
+            logger.info(f"Tokens copied to: {self._dir_tokens_work}")
+            try:
+                # Download FASTA files
+                paths_fasta = self._download_fasta_files(metadata)
 
-        # Download FASTA files
-        paths_fasta = self._download_fasta_files(metadata)
-
-        # Download profiles
-        if include_profiles:
-            href_profiles = str(furl(url).add(path='profiles_csv'))
-            self._retrieve_page(href_profiles, self.dir_out / 'profiles.tsv')
-            logger.info('Profiles downloaded')
+                # Download profiles
+                if include_profiles:
+                    href_profiles = str(furl(url).add(path='profiles_csv'))
+                    self._retrieve_page(href_profiles, self.dir_out / 'profiles.tsv')
+                    logger.info('Profiles downloaded')
+            finally:
+                self._dir_tokens_work = None
 
         # Create a TXT file with all FASTA files
         self.create_fasta_list(paths_fasta)
