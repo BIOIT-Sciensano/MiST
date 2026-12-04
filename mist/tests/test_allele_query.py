@@ -242,6 +242,25 @@ class TestAlleleQuery(unittest.TestCase):
                     results.append(AlleleQueryMinimap2(dir_db=self.db_path).query(path_fasta, threads=threads))
             self.assertEqual(results[0], results[1], f'Results differ for {name}')
 
+    def test_filter_seeds(self) -> None:
+        """
+        Tests that seeds below the default chaining thresholds are only retained if they cover enough of the allele.
+        :return: None
+        """
+        data_mm2 = pd.DataFrame(
+            {
+                'sseqid': ['default_low_cov', 'relaxed_high_cov', 'relaxed_low_cov', 'few_minimizers_low_cov'],
+                'sstart': [0, 0, 10, 0],
+                'send': [50, 40, 36, 60],
+                'slen': [1000, 48, 400, 400],
+                'tag_s1': ['s1:i:50', 's1:i:35', 's1:i:26', 's1:i:60'],
+                'tag_cm': ['cm:i:5', 'cm:i:4', 'cm:i:4', 'cm:i:2'],
+            }
+        )
+        data_filtered = AlleleQueryMinimap2._filter_seeds(data_mm2)
+        self.assertEqual(data_filtered['sseqid'].tolist(), ['default_low_cov', 'relaxed_high_cov'])
+        self.assertEqual(len(AlleleQueryMinimap2._filter_seeds(pd.DataFrame())), 0)
+
     def test_min_mid_occ(self) -> None:
         """
         Tests that the minimizer occurrence cutoff scales with the largest nb. of representative alleles per locus.
