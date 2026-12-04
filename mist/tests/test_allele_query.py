@@ -1,3 +1,4 @@
+import json
 import unittest
 import unittest.mock
 from importlib.resources import files
@@ -8,7 +9,7 @@ import pandas as pd
 from mist.app import NAME_REPR_INFO, model
 from mist.app.query.allelequeryminimap import AlleleQueryMinimap2, MultiStrategy
 from mist.app.query.seqholder import SeqHolder
-from mist.app.utils import dbutils, testingutils
+from mist.app.utils import dbutils, sequenceutils, testingutils
 from mist.scripts.mistindex import MistIndex
 
 
@@ -187,6 +188,49 @@ class TestAlleleQuery(unittest.TestCase):
             expected_tag = TestAlleleQuery.get_expected_tag(allele_by_locus[locus])
             self.assertIn(expected_tag, res.tags, f"No exact match for {locus}")
             self.assertEqual(res.allele_str, allele_by_locus[locus], f"Wrong allele for {locus}")
+
+    def test_allele_hashes_exact(self) -> None:
+        """
+        Tests that the hashes of exact matches correspond to the allele hashes stored in the database.
+        :return: None
+        """
+        for name in ('perfect_hits', 'multi_hit'):
+            path_fasta = Path(str(files('mist').joinpath(f'resources/testdata/query-{name}.fasta')))
+            caller = AlleleQueryMinimap2(dir_db=self.db_path, multi_strategy=MultiStrategy.ALL)
+            result_by_locus = caller.query(path_fasta)
+            for locus, res in result_by_locus.items():
+                with open(self.db_path / locus / 'mist_db.json') as handle:
+                    hash_by_allele = {allele: h for h, allele in json.load(handle)['hashes'].items()}
+                for allele_res in res.allele_results:
+                    self.assertEqual(allele_res.allele_hash, hash_by_allele[allele_res.allele], f'{name}: {locus}')
+
+    def test_allele_hashes_novel(self) -> None:
+        """
+        Tests that novel alleles are hashed on their sequence, independent of the strand.
+        :return: None
+        """
+        hashes = []
+        for name in ('novel', 'novel_rc'):
+            path_fasta = Path(str(files('mist').joinpath(f'resources/testdata/query-{name}.fasta')))
+            res = AlleleQueryMinimap2(dir_db=self.db_path).query(path_fasta)['NEIS0140-subset']
+            allele_res = res.allele_results[0]
+            self.assertEqual(allele_res.allele_hash, sequenceutils.hash_sequence(allele_res.sequence))
+            hashes.append(allele_res.allele_hash)
+        self.assertEqual(hashes[0], hashes[1])
+
+    def test_allele_hashes_exact_rc(self) -> None:
+        """
+        Tests that exact matches on the reverse strand report the hash stored in the database.
+        :return: None
+        """
+        seq = 'ATGAAACCCGGGTAA'
+        seq_rc = sequenceutils.rev_complement(seq)
+        data_locus = {'hashes': {sequenceutils.hash_sequence(seq): '5'}}
+        alignment = model.Alignment(seq_id='contig', start=1, end=len(seq), strand='+')
+        for seq_query in (seq, seq_rc):
+            res = AlleleQueryMinimap2._extract_exact_match(seq_query, alignment, data_locus)
+            self.assertEqual(res.allele, '5')
+            self.assertEqual(res.allele_hash, sequenceutils.hash_sequence(seq))
 
     def test_all_absent(self) -> None:
         """

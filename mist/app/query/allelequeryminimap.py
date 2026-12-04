@@ -118,12 +118,14 @@ class AlleleQueryMinimap2:
         :param data_locus: Locus data
         :return: Match
         """
-        allele = data_locus['hashes'].get(sequenceutils.hash_sequence(seq))
+        allele_hash = sequenceutils.hash_sequence(seq)
+        allele = data_locus['hashes'].get(allele_hash)
         if allele is None:
-            allele = data_locus['hashes'].get(sequenceutils.hash_sequence(sequenceutils.rev_complement(seq)))
+            allele_hash = sequenceutils.hash_sequence(seq, rev_comp=True)
+            allele = data_locus['hashes'].get(allele_hash)
         if allele is None:
             return None
-        return model.AlleleResult(allele=allele, alignment=alignment, length=len(seq))
+        return model.AlleleResult(allele=allele, alignment=alignment, length=len(seq), allele_hash=allele_hash)
 
     def _extract_partial_match(self, df_alignment: pd.DataFrame, locus_name: str) -> model.QueryResult:
         """
@@ -188,6 +190,7 @@ class AlleleQueryMinimap2:
                     length=len(seq),
                     sequence=seq,
                     closest_alleles=seq_ids_closest,
+                    allele_hash=allele_hash,
                 )
             ],
             tags=[model.Tag.NOVEL],

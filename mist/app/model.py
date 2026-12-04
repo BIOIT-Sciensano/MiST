@@ -81,6 +81,7 @@ class AlleleResult:
     length: int
     sequence: str | None = None
     closest_alleles: list[str] | None = None
+    allele_hash: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)

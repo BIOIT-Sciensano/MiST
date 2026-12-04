@@ -4,6 +4,7 @@ import unittest
 from importlib.resources import files
 from pathlib import Path
 
+import pandas as pd
 from click.testing import CliRunner
 
 from mist.app.loggers.logger import initialize_logging
@@ -267,6 +268,46 @@ class TestCall(unittest.TestCase):
             self.assertEqual(result.exit_code, 0)
             self.assertEqual(MistDists.parse_tsv(path_tsv)[0], 'my_sample_id')
             self.assertEqual(MistDists.parse_json(path_json)[0], 'my_sample_id')
+
+    def test_call_allele_hashes(self) -> None:
+        """
+        Tests that the allele hashes are included in the TSV and JSON output.
+        :return: None
+        """
+        runner = CliRunner()
+        with testingutils.get_temp_dir() as dir_temp:
+            path_json = Path(dir_temp, 'alleles.json')
+            path_tsv = Path(dir_temp, 'alleles.tsv')
+
+            # noinspection PyTypeChecker
+            result = runner.invoke(
+                cli,
+                [
+                    'call',
+                    '--fasta',
+                    str(files('mist').joinpath('resources/testdata/query-novel.fasta')),
+                    '--db',
+                    str(self.db_path),
+                    '--out-json',
+                    str(path_json),
+                    '--out-tsv',
+                    str(path_tsv),
+                ],
+                catch_exceptions=False,
+            )
+            self.assertEqual(result.exit_code, 0)
+
+            data_tsv = pd.read_csv(path_tsv, sep='\t', index_col='locus')
+            with path_json.open() as handle:
+                data_json = json.load(handle)
+
+            # Novel allele: full hash, consistent between both outputs
+            allele_res = data_json['alleles']['NEIS0140-subset']['allele_results'][0]
+            self.assertEqual(allele_res['allele_hash'], sequenceutils.hash_sequence(allele_res['sequence']))
+            self.assertEqual(data_tsv.loc['NEIS0140-subset', 'allele_hash'], allele_res['allele_hash'])
+
+            # Missing allele
+            self.assertEqual(data_tsv.loc['NEIS0159-subset', 'allele_hash'], '-')
 
 
 if __name__ == '__main__':

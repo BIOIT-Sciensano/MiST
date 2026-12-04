@@ -50,6 +50,18 @@ class MistCaller:
         self._export_novel = export_novel
         self._min_id_novel = min_id_novel
 
+    @staticmethod
+    def _get_allele_hash_str(res: model.QueryResult) -> str:
+        """
+        Returns the allele hash(es) matching the reported allele string (multiple hashes are separated by '__').
+        :param res: Query result
+        :return: Allele hash string
+        """
+        if len(res.allele_results) == 0:
+            return model.ALLELE_MISSING
+        hash_by_allele = {r.allele: r.allele_hash for r in res.allele_results}
+        return '__'.join(hash_by_allele[allele] or '-' for allele in res.allele_str.split('__'))
+
     def _results_to_df(self, result_by_locus: dict[str, model.QueryResult]) -> pd.DataFrame:
         """
          Converts the typing results into a dataframe.
@@ -62,6 +74,7 @@ class MistCaller:
                     # Main result
                     'locus': locus,
                     'allele': res.allele_str,
+                    'allele_hash': self._get_allele_hash_str(res),
                     'length': ';'.join(str(x.length) for x in res.allele_results)
                     if len(res.allele_results) > 0
                     else '-',
