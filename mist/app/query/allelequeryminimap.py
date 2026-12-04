@@ -68,6 +68,15 @@ class AlleleQueryMinimap2:
     # Minimum nb. of loci per worker process (avoid overhead for small schemes)
     MIN_LOCI_PER_WORKER = 50
 
+    # Chaining thresholds, relaxed from the Minimap2 defaults (-m 40 -n 3) for very short alleles (~50bp)
+    MIN_CHAIN_SCORE = 20
+    MIN_CHAIN_MINIMIZERS = 2
+
+    # Only retain seeds that cover 50% of the representative allele and pass the default filter
+    MIN_CHAIN_SCORE_DEFAULT = 40
+    MIN_CHAIN_MINIMIZERS_DEFAULT = 3
+    MIN_COVERAGE_RELAXED = 0.5
+
     def __init__(
         self,
         dir_db: Path,
@@ -106,6 +115,25 @@ class AlleleQueryMinimap2:
         data_mm2['query_name'] = data_mm2['qseqid']
         data_mm2['query_start'] = data_mm2['qstart'] + 1 - overhang_left.where(is_plus, overhang_right)
         data_mm2['query_end'] = data_mm2['qend'] + overhang_right.where(is_plus, overhang_left)
+
+    @staticmethod
+    def _filter_seeds(data_mm2: pd.DataFrame) -> pd.DataFrame:
+        """
+        Filters the seed alignments obtained with the relaxed chaining thresholds. Seeds that pass the default Minimap2
+        thresholds are always retained, other seeds only if they cover a sufficient fraction of the representative
+        allele (i.e., seeds on short alleles).
+        :param data_mm2: Minimap2 alignment data
+        :return: Filtered alignment data
+        """
+        if len(data_mm2) == 0:
+            return data_mm2
+        chain_score = data_mm2['tag_s1'].str.rsplit(':', n=1).str[-1].astype(int)
+        nb_minimizers = data_mm2['tag_cm'].str.rsplit(':', n=1).str[-1].astype(int)
+        coverage = (data_mm2['send'] - data_mm2['sstart']) / data_mm2['slen']
+        passes_default = (chain_score >= AlleleQueryMinimap2.MIN_CHAIN_SCORE_DEFAULT) & (
+            nb_minimizers >= AlleleQueryMinimap2.MIN_CHAIN_MINIMIZERS_DEFAULT
+        )
+        return data_mm2[passes_default | (coverage >= AlleleQueryMinimap2.MIN_COVERAGE_RELAXED)].copy()
 
     @staticmethod
     def _extract_exact_match(
@@ -298,13 +326,21 @@ class AlleleQueryMinimap2:
         min_mid_occ = self._get_min_mid_occ()
         logger.info(f'Performing seed alignment with Minimap2 (min. occurrence cutoff: {min_mid_occ:,})')
         data_mm2 = minimap2utils.align(
-            path_fasta, path_db, include_cigar=False, threads=threads, min_mid_occ=min_mid_occ
+            path_fasta,
+            path_db,
+            include_cigar=False,
+            threads=threads,
+            min_mid_occ=min_mid_occ,
+            min_chain_score=AlleleQueryMinimap2.MIN_CHAIN_SCORE,
+            min_chain_minimizers=AlleleQueryMinimap2.MIN_CHAIN_MINIMIZERS,
         )
         logger.info(f'{len(data_mm2):,} seed alignments')
         if self._save_minimap2:
             path_out = self._dir_out / 'minimap2_parsed.tsv'
             data_mm2.to_csv(path_out, sep='\t', index=False)
             logger.info(f'Saved minimap2 output to: {path_out}')
+        data_mm2 = AlleleQueryMinimap2._filter_seeds(data_mm2)
+        logger.info(f'{len(data_mm2):,} seed alignments (after filtering)')
 
         # Check for empty results
         if len(data_mm2) == 0:

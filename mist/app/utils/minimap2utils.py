@@ -42,6 +42,8 @@ def align(
     include_cigar: bool = False,
     threads: int = 1,
     min_mid_occ: int | None = None,
+    min_chain_score: int | None = None,
+    min_chain_minimizers: int | None = None,
 ) -> pd.DataFrame:
     """
     Runs Minimap2 on the input sequence and DB.
@@ -50,6 +52,8 @@ def align(
     :param include_cigar: Include cigar string in output
     :param threads: Number of threads to use
     :param min_mid_occ: Lower bound for the minimizer occurrence cutoff (-U)
+    :param min_chain_score: Minimum chaining score (-m, Minimap2 default: 40)
+    :param min_chain_minimizers: Minimum nb. of minimizers on a chain (-n, Minimap2 default: 3)
     :return: Output results as DataFrame
     """
     command = Command(
@@ -64,6 +68,8 @@ def align(
             ]
             + (['-c -O 25 -E 1'] if include_cigar else [])  # gap penalties only apply to base-level alignment
             + ([f'-U {min_mid_occ}'] if min_mid_occ is not None else [])
+            + ([f'-m {min_chain_score}'] if min_chain_score is not None else [])
+            + ([f'-n {min_chain_minimizers}'] if min_chain_minimizers is not None else [])
         )
     )
     command.run(Path().cwd(), disable_logging=False)
